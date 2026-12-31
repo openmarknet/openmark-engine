@@ -1,0 +1,25 @@
+{
+  "name": "@openmark/engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "openmark": "node src/cli.ts",
+    "test": "env -u OPENMARK_BOX node --test test/unit.test.ts test/api.test.ts test/guest.test.ts test/wallet.test.ts test/ai.test.ts test/library.test.ts test/projects.test.ts test/signature.test.ts test/harden.test.ts test/money.test.ts test/orders.test.ts",
+    "test:box": "node --test test/benchmark.test.ts test/box.test.ts test/deeper.test.ts test/hard.test.ts test/project.test.ts test/repeat.test.ts test/stress.test.ts test/token.test.ts test/versions.test.ts",
+    "check": "tsc"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/pg": "^8",
+    "typescript": "^5"
+  },
+  "license": "AGPL-3.0-only"
+}
