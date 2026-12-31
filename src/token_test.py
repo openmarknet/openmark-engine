@@ -15,6 +15,9 @@ def shape(t):
 
 def guesses_for(inputs):
     """The usual guesses. An address named after an exchange gets our pretend one."""
+    # The places below count one word for each value. Structs and lists of fixed length take more.
+    if any(x["type"].startswith("tuple") or re.search(r"\[\d+\]$", x["type"]) for x in inputs):
+        return []
     out = starts(inputs)
     at = [i for i, x in enumerate(inputs) if x["type"] == "address" and re.search(r"router|factory|pair|dex|swap", x["name"], re.I)]
     for n, g in enumerate(out):

@@ -183,48 +183,79 @@ def kind(t):
     return None
 
 
-def shape(i, depth=0):
+def form(i, depth=0):
     """An argument with everything in it, for the driver: a list is "l", a list of fixed length "f" and its length, a struct "t" and the number of its parts. None when it is too large or too deep to fill in."""
     t = i["type"]
     if m := re.search(r"\[(\d*)\]$", t):
-        inside = shape({**i, "type": t[: m.start()]}, depth + 1)
+        inside = form({**i, "type": t[: m.start()]}, depth + 1)
         n = int(m[1] or 0)
         out = None if inside is None or depth > 2 or n > 8 or (m[1] and not n) else (b"f" + bytes([n]) if m[1] else b"l\0") + inside
     elif t == "tuple":
-        parts = [shape(x, depth + 1) for x in i["components"]]
+        parts = [form(x, depth + 1) for x in i["components"]]
         out = None if None in parts or depth > 2 or not 0 < len(parts) <= 16 else b"t" + bytes([len(parts)]) + b"".join(parts)
     else:
         out = kind(t)
     return out if out is None or len(out) <= 80 else None
 
 
+def scalar(i, usual, small, inside):
+    """One plain start value: (its word, its tail or None)."""
+    t, name = i["type"], i["name"].lower()
+    if t == "address":
+        coin = i.get("internalType", "").startswith("contract") or re.search(r"token|asset|coin|currency|currencies|underlying|weth|usd", name)
+        return bytes.fromhex(COIN if bool(coin) != bool(usual) else OWNER).rjust(32, b"\0"), None
+    if t in ("string", "bytes"):
+        return None, (4).to_bytes(32, "big") + b"Test".ljust(32, b"\0")
+    if t == "bool":
+        return (1 - small).to_bytes(32, "big"), None
+    if t.startswith("bytes"):
+        return b"\0" * 32, None
+    n = 18 if "decimal" in name else 100 if re.search(r"fee|bps|percent|rate|tax", name) else 86400 if re.search(r"time|delay|period|duration", name) else 10**24 if re.search(r"supply|cap|max|limit", name) else 10**18
+    # Shares in a list with one entry have to be the whole: 100% is written as 10,000 or as 100.
+    if inside and re.search(r"share|weight|bps|percent|part|portion", name):
+        n = 100 if small else 10_000
+    elif small:
+        n = 1
+    return min(n, 2 ** (int(KIND.match(t)[2]) - 1) - 1).to_bytes(32, "big"), None
+
+
+def pack(parts):
+    """Several values one after the other, each as (word or words, None) or (None, tail), as the chain wants them."""
+    size, head, tail = sum(32 if w is None else len(w) for w, _ in parts), b"", b""
+    for w, more in parts:
+        head += (size + len(tail)).to_bytes(32, "big") if w is None else w
+        tail += more or b""
+    return head + tail
+
+
+def one_start(i, usual, small, filled, inside=False):
+    """A start value of any type. Lists get one entry, or none when filled is false."""
+    t = i["type"]
+    if m := re.search(r"\[(\d*)\]$", t):
+        entry = {**i, "type": t[: m.start()]}
+        if not m[1]:
+            return None, (1).to_bytes(32, "big") + pack([one_start(entry, usual, small, filled, True)]) if filled else (0).to_bytes(32, "big")
+        parts = [one_start(entry, usual, small, filled, True) for _ in range(int(m[1]))]
+    elif t == "tuple":
+        parts = [one_start(x, usual, small, filled, inside) for x in i["components"]]
+    else:
+        return scalar(i, usual, small, inside)
+    return (None, pack(parts)) if any(w is None for w, _ in parts) else (pack(parts), None)
+
+
 def starts(inputs):
     """Guesses for the values a contract wants at its start. The first one it accepts is used."""
-    if any(kind(i["type"]) is None for i in inputs):
+    if any(form(i) is None for i in inputs):
         return []
+    lists = [n for n, i in enumerate(inputs) if i["type"].endswith("[]")]
+    # With lists: one entry in each, then only in the first one, then none at all.
+    ways = [set(lists), set(lists[:1]), set()] if lists else [set()]
     out = []
-    for usual, small in ((0, 0), (1, 0), (0, 1), (1, 1)):
-        words, tail = [], b""
-        for i in inputs:
-            t, name = i["type"], i["name"].lower()
-            if t == "address":
-                coin = i.get("internalType", "").startswith("contract") or re.search(r"token|asset|coin|currency|underlying|weth|usd", name)
-                word = bytes.fromhex(COIN if bool(coin) != bool(usual) else OWNER).rjust(32, b"\0")
-            elif t in ("string", "bytes"):
-                word = (len(inputs) * 32 + len(tail)).to_bytes(32, "big")
-                tail += (4).to_bytes(32, "big") + b"Test".ljust(32, b"\0")
-            elif t == "bool":
-                word = (1 - small).to_bytes(32, "big")
-            elif t.startswith("bytes"):
-                word = b"\0" * 32
-            else:
-                n = 18 if "decimal" in name else 100 if re.search(r"fee|bps|percent|rate|tax", name) else 86400 if re.search(r"time|delay|period|duration", name) else 10**24 if re.search(r"supply|cap|max|limit", name) else 10**18
-                n = 1 if small else n
-                word = min(n, 2 ** (int(KIND.match(t)[2]) - 1) - 1).to_bytes(32, "big")
-            words.append(word)
-        guess = b"".join(words) + tail
-        if guess not in out:
-            out.append(guess)
+    for way in ways:
+        for usual, small in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            guess = pack([one_start(i, usual, small, n in way) for n, i in enumerate(inputs)])
+            if guess not in out:
+                out.append(guess)
     return out
 
 
@@ -232,7 +263,7 @@ def harness(n, c, guesses, tries):
     """The Solidity text that points the driver at one contract."""
     fns, skipped, asks, totals = [], [], [], []
     for f, id in ((f, c["hashes"][f"{f['name']}({','.join(whole(i) for i in f['inputs'])})"]) for f in c["abi"] if f["type"] == "function"):
-        kinds, sees = [shape(i) for i in f["inputs"]], f["stateMutability"] in ("view", "pure")
+        kinds, sees = [form(i) for i in f["inputs"]], f["stateMutability"] in ("view", "pure")
         number = len(f["outputs"]) == 1 and f["outputs"][0]["type"].startswith("uint")
         if sees:
             if number and kinds == [b"a\x14"]:
@@ -303,7 +334,7 @@ def stress(all_rounds):
             left[key] = "needs start values the test cannot guess"
         elif not any(f["type"] == "function" and f["stateMutability"] in ("payable", "nonpayable") for f in c["abi"]):
             left[key] = "has no function that changes anything"
-        elif not any(f["type"] == "function" and f["stateMutability"] in ("payable", "nonpayable") and None not in [shape(i) for i in f["inputs"]] for f in c["abi"]):
+        elif not any(f["type"] == "function" and f["stateMutability"] in ("payable", "nonpayable") and None not in [form(i) for i in f["inputs"]] for f in c["abi"]):
             left[key] = "has only functions whose arguments the test cannot make"
         elif len(ready) == MOST:
             left[key] = f"was over the limit of {MOST} contracts"

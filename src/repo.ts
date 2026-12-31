@@ -60,15 +60,22 @@ const direct: Git = async (path, accept) => {
 export const github = careful(direct, { hourly: token ? 4500 : 50 });
 
 /** The files an audit of a project reads. */
-export const TAKE = /\.(sol|vy|ts|tsx|js|jsx|mjs|cjs|rs|py|go|move|cairo|java|kt|swift|c|h|cpp|hpp|cs|php|rb)$/i, SKIP = /(^|\/)(node_modules|\.[^/]+)(\/|$)/;
+export const TAKE = /\.(sol|vy|yul|huff|eas|ts|tsx|js|jsx|mjs|cjs|rs|py|go|move|cairo|java|kt|swift|c|h|cpp|hpp|cs|php|rb)$/i, SKIP = /(^|\/)(node_modules|\.[^/]+)(\/|$)/;
+/** Code that runs on the chain itself. */
+export const CHAIN = /\.(sol|vy|yul|huff|eas)$/;
+/** Folders and names of tests and helpers, the same as ASIDE in compile.py. A test compares the two. */
+export const ASIDE = /(^|\/)(lib|tests?|scripts?|node_modules|mocks?|certora|harness(es)?|echidna|halmos|medusa|fuzz(ing)?)\/|\.(t|s)\.sol$/;
+/** A project in another language whose Solidity files are all tests. Its tests are not the project, so nobody judges them. app/closer.js has the same rule. */
+export const onlyTests = (paths: string[]) => { const sol = paths.filter(p => p.endsWith(".sol")); return sol.length > 0 && sol.every(p => ASIDE.test(p)) && paths.some(p => CHAIN.test(p) && !p.endsWith(".sol") && !ASIDE.test(p)); };
 type Blob = { path: string; type: string; mode?: string; sha: string; size?: number };
 export function pick<T extends Blob>(tree: T[], path: string): T[] {
   const all = tree.filter(x => x.type === "blob" && x.mode !== "120000" && TAKE.test(x.path) && !SKIP.test(x.path) && (!path || x.path === path || x.path.startsWith(`${path}/`)));
-  // A large project with contracts is read for its contracts.
-  const fits = (l: T[]) => l.length <= LIMITS.files && l.reduce((n, x) => n + (x.size ?? 0), 0) <= LIMITS.bytes, sol = all.filter(x => x.path.endsWith(".sol"));
-  return fits(all) || !sol.length ? all : sol;
+  // A large project with contracts is read for its contracts. Solidity alone is enough only when it is the larger part of them, so a project in Yul is never judged by its one test file.
+  const size = (l: T[]) => l.reduce((n, x) => n + (x.size ?? 0), 0), fits = (l: T[]) => l.length <= LIMITS.files && size(l) <= LIMITS.bytes, own = all.filter(x => CHAIN.test(x.path)), sol = own.filter(x => x.path.endsWith(".sol"));
+  return fits(all) || !own.length ? all : !fits(own) && size(sol) * 2 >= size(own) ? sol : own;
 }
-export const blobHash = (content: string) => { const b = Buffer.from(content, "utf8"); return createHash("sha1").update(`blob ${b.length}\0`).update(b).digest("hex"); };
+/** The name GitHub gives to a file. A newer project uses SHA-256 for it, which is 64 signs long instead of 40. */
+export const blobHash = (content: string, long = false) => { const b = Buffer.from(content, "utf8"); return createHash(long ? "sha256" : "sha1").update(`blob ${b.length}\0`).update(b).digest("hex"); };
 
 const NOTHING = "GitHub shows no public code at this address.", ODD = "GitHub did not answer as expected. Try again in a few minutes.";
 function json(a: Answer): any {
@@ -106,12 +113,12 @@ export async function verify(at: RepoRef, files: SourceFile[], git: Git = github
     if (a.status === 200) { sha = a.text.trim(); break; }
     if (a.status !== 404 && a.status !== 422) json(a);
   }
-  if (!/^[0-9a-f]{40,64}$/.test(sha)) throw new InputError(NOTHING);
+  if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) throw new InputError(NOTHING);
   const tree = json(await git(`${where}/git/trees/${sha}?recursive=1`, JSON_TYPE));
   if (tree?.truncated || !Array.isArray(tree?.tree)) throw new InputError("This repository is too large to read this way. Paste the code to check it in private.");
   const real = new Map(pick(tree.tree as Blob[], at.path).map(x => [x.path, x.sha])), sent = new Set(files.map(f => f.path));
   if (!real.size) throw new InputError("There is no code at this address that OpenMark can read.");
-  const other = files.find(f => real.get(f.path) !== blobHash(f.content)), gone = [...real.keys()].find(p => !sent.has(p));
+  const other = files.find(f => real.get(f.path) !== blobHash(f.content, real.get(f.path)?.length === 64)), gone = [...real.keys()].find(p => !sent.has(p));
   if (other) throw new InputError(`${other.path} is not the same as on GitHub. The project may have changed a moment ago, so bring it in again.`);
   if (gone) throw new InputError(`${gone} is missing. A public audit needs every code file of the project.`);
   return { repo: name, repoId: id, commit: sha, path: at.path };

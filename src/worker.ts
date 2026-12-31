@@ -34,9 +34,9 @@ async function inside(task: Task, port: MessagePort): Promise<unknown> {
   let n = 0;
   port.on("message", (m: { n: number; value?: unknown; error?: string }) => { const w = waiting.get(m.n); waiting.delete(m.n); if (m.error) w?.bad(new Error(m.error)); else w?.done(m.value); });
   const ask = (what: "get" | "put", key: string, value?: unknown) => new Promise<unknown>((done, bad) => { waiting.set(++n, { done, bad }); port.postMessage({ n, what, key, value }); });
-  const used = { in: 0, out: 0 };
+  const used: { in: number; out: number; cut?: number } = { in: 0, out: 0 };
   const r = await audit(task.files, task.manifest, task.origin, { get: k => ask("get", k), put: async (k, v) => { await ask("put", k, v); } }, step => port.postMessage({ step }), { ask: models(used), wanted: task.ai }, task.attacks);
-  if (used.in) console.log(`AI review: ${used.in} tokens in, ${used.out} out`);
+  if (used.in || used.cut) console.log(`AI review: ${used.in} tokens in, ${used.out} out${used.cut ? `, ${used.cut} answers cut off and not counted` : ""}`);
   return fit(r);
 }
 
@@ -82,14 +82,14 @@ async function patient<T>(work: () => Promise<T>): Promise<T> {
   for (let n = 1; ; n++) try { return await work(); } catch (e) { if (n >= 5 || !noConnection(e)) throw e; await new Promise(r => setTimeout(r, 250 * 2 ** n)); }
 }
 
-/** How long one audit may take. The longest is sixteen minutes: with AI, with the sandbox and with saved attacks. A worker may hold a job for LEASE_MINUTES (store.ts), which has to stay longer, because the result still has to be saved. */
+/** How long one audit may take. The longest is 28 and a half minutes: with AI, with the sandbox and with saved attacks. A worker may hold a job for LEASE_MINUTES (store.ts), which has to stay longer, because the result still has to be saved. */
 export function auditTime(job: Pick<Job, "origin" | "ai" | "attacks">, box = hasBox): number {
-  if (!box) return job.origin === "benchmark" ? 300_000 : job.ai ? 840_000 : 60_000;
-  return (job.ai ? 900_000 : 390_000) + (job.attacks.length ? 60_000 : 0);
+  if (!box) return job.origin === "benchmark" ? 300_000 : job.ai ? 1_590_000 : 60_000;
+  return (job.ai ? 1_650_000 : 390_000) + (job.attacks.length ? 60_000 : 0);
 }
 /** Does one waiting audit. Returns false when nothing waits. */
-export async function workOnce(store: Store, limits: { ms?: number; mb?: number } = {}): Promise<boolean> {
-  const job = await store.claim();
+export async function workOnce(store: Store, limits: { ms?: number; mb?: number; quick?: boolean } = {}): Promise<boolean> {
+  const job = await store.claim(limits.quick);
   if (!job) return false;
   const ms = limits.ms ?? auditTime(job);
   try { const r = await inThread<Result & { leftOut: LeftOut[] }>({ kind: "audit", files: job.files, manifest: job.manifest, origin: job.origin, ai: job.ai, attacks: job.attacks }, ms, limits.mb ?? 512, store.toolCache, step => void store.step(job, step).catch(() => {})); await patient(() => store.finish(job, r)); }
@@ -101,15 +101,17 @@ export async function workOnce(store: Store, limits: { ms?: number; mb?: number 
   return true;
 }
 
+/** Two audits can run side by side. The second place never takes one with an AI review, so a long review does not hold up everybody else. The sandbox has room for two boxes at a time. */
 export function startWorker(store: Store, idleMs = 1000) {
-  let running = true, wake = () => {}, swept = 0;
-  const loop = (async () => {
+  let running = true, swept = 0; const wake = [() => {}, () => {}];
+  const loops = [false, true].map(async (quick, i) => {
     while (running) {
       let busy = false;
-      if (Date.now() - swept > 3_600_000) { swept = Date.now(); await store.sweep().catch(e => console.error("sweep:", describeError(e))); }
-      try { busy = await workOnce(store); } catch (e) { console.error("worker:", describeError(e)); }
-      if (!busy && running) await new Promise<void>(r => { const t = setTimeout(r, idleMs); wake = () => { clearTimeout(t); r(); }; });
+      if (!quick && Date.now() - swept > 3_600_000) { swept = Date.now(); await store.sweep().catch(e => console.error("sweep:", describeError(e))); }
+      try { busy = await workOnce(store, { quick }); } catch (e) { console.error("worker:", describeError(e)); }
+      if (!busy && running) await new Promise<void>(r => { const t = setTimeout(r, idleMs); wake[i] = () => { clearTimeout(t); r(); }; });
     }
-  })();
-  return { kick: () => wake(), stop: () => { running = false; wake(); return loop; } };
+  });
+  const kick = () => { for (const w of wake) w(); };
+  return { kick, stop: async () => { running = false; kick(); await Promise.all(loops); } };
 }

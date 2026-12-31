@@ -6,6 +6,8 @@
 //   OPENMARK_AI_JUDGE           name of the model that decides at the end, the one of the skeptic when left out
 //   OPENMARK_AI_PROMPTS         folder with reviewer.md, look-*.md, skeptic.md and judge.md, the folder private when left out
 import { readFileSync, statSync } from "node:fs";
+import { request as plain, type IncomingMessage } from "node:http";
+import { request as secure } from "node:https";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,6 +22,12 @@ type Settings = { url: string; key: string; model: Record<Role, string>; orders:
 const MAX_ANSWER = 512 * 1024, MAX_STREAM = 16 * 1024 * 1024, TRIES = 3;
 /** The thinking counts too. The reviewer looks at everything at once and needs the most room, the other two get a few claims at a time. */
 const MAX_TOKENS: Record<Role, number> = { reviewer: 64_000, skeptic: 16_000, judge: 16_000 };
+
+/** How long one answer may take. Hard code needs more than 400 seconds of thinking, and an answer that is cut off is lost but can still cost money. */
+export const ANSWER_MS = 900_000;
+
+/** No new question goes out in one audit after this many tokens of answers. It keeps one strange contract from using up the budget of a whole day. */
+export const MOST_OUT = 200_000;
 
 /** Reads the settings. The reason never holds a value, so it can be logged. */
 export function settings(env: NodeJS.ProcessEnv = process.env): Settings | { missing: string } {
@@ -39,10 +47,18 @@ export function settings(env: NodeJS.ProcessEnv = process.env): Settings | { mis
 }
 export const aiReady = (env: NodeJS.ProcessEnv = process.env) => env.OPENMARK_AI === "on" && !("missing" in settings(env));
 
-const flowing = (res: Response) => /^text\/event-stream/i.test(res.headers.get("content-type") ?? "");
-async function limited(res: Response): Promise<string> {
+const flowing = (res: IncomingMessage) => /^text\/event-stream/i.test(res.headers["content-type"] ?? "");
+/** One question over the network. The fetch of Node ends every connection that stays silent for 300 seconds, whatever limit it is given, and a model that thinks can be silent for longer. Here only the signal ends it. A redirect could carry the code to another address, so none is followed. */
+const post = (to: string, headers: Record<string, string>, body: string, signal: AbortSignal) => new Promise<IncomingMessage>((done, bad) => {
+  const url = new URL(to), req = (url.protocol === "https:" ? secure : plain)(url, { method: "POST", agent: false, signal, headers: { ...headers, "content-length": Buffer.byteLength(body) } });
+  // A sign of life every 30 seconds keeps routers on the way from forgetting a silent connection.
+  req.on("socket", s => s.setKeepAlive(true, 30_000)); req.on("error", bad);
+  req.on("response", res => { if (res.statusCode! >= 300 && res.statusCode! < 400) { res.destroy(); return bad(new Error("a redirect is not followed")); } done(res); });
+  req.end(body);
+});
+async function limited(res: IncomingMessage): Promise<string> {
   const parts: Uint8Array[] = [], most = flowing(res) ? MAX_STREAM : MAX_ANSWER; let size = 0;
-  for await (const part of res.body ?? []) { if ((size += part.length) > most) throw new ModelError("the model answered with too much text"); parts.push(part); }
+  for await (const part of res as AsyncIterable<Buffer>) { if ((size += part.length) > most) throw new ModelError("the model answered with too much text"); parts.push(part); }
   return Buffer.concat(parts).toString("utf8");
 }
 const wait = (ms: number, signal?: AbortSignal) => new Promise<void>((done, bad) => {
@@ -65,8 +81,9 @@ export function whole(text: string): Answer {
 }
 
 /** A connection to the models. Errors name the kind of trouble only: never the key, the code or the answer. */
-export function connect(s: Settings, used: { in: number; out: number } = { in: 0, out: 0 }): Ask {
+export function connect(s: Settings, used: { in: number; out: number; cut?: number } = { in: 0, out: 0 }): Ask {
   return async (role, content, schema, signal, look) => {
+    if (used.out >= MOST_OUT) throw new ModelError("this audit has used up its budget");
     const body = JSON.stringify({
       model: s.model[role], max_tokens: MAX_TOKENS[role], messages: [{ role: "system", content: look ? `${s.orders[role].trimEnd()}\n\n${s.orders[look]}` : s.orders[role] }, { role: "user", content }],
       // A long answer comes piece by piece. A connection on which nothing moves for a while can be cut on the way, and then the answer is lost.
@@ -74,17 +91,18 @@ export function connect(s: Settings, used: { in: number; out: number } = { in: 0
       response_format: { type: "json_schema", json_schema: { name: role, strict: true, schema } },
     });
     for (let n = 1; ; n++) {
-      const limit = AbortSignal.timeout(400_000); let res: Response, text = "";
+      const limit = AbortSignal.timeout(ANSWER_MS), start = Date.now(); let res: IncomingMessage, text = "";
       try {
-        // A redirect could carry the code to another address, so none is followed.
-        res = await fetch(`${s.url}/chat/completions`, { method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, limit]) : limit, headers: { "content-type": "application/json", authorization: `Bearer ${s.key}` }, body });
+        res = await post(`${s.url}/chat/completions`, { "content-type": "application/json", authorization: `Bearer ${s.key}` }, body, signal ? AbortSignal.any([signal, limit]) : limit);
         text = await limited(res);
       } catch (e) {
-        if (e instanceof ModelError) throw e; if (signal?.aborted || limit.aborted) throw new ModelError("the review ran out of time", !signal?.aborted);
+        // A lost answer can still cost money, so the log counts it.
+        if (e instanceof ModelError) throw e; if (signal?.aborted || limit.aborted || Date.now() - start > 60_000) used.cut = (used.cut ?? 0) + 1; if (signal?.aborted || limit.aborted) throw new ModelError("the review ran out of time", !signal?.aborted);
         if (n < TRIES) { await wait(n * 1000, signal); continue; } throw new ModelError("the model could not be reached");
       }
-      if ([429, 500, 502, 503, 504, 529].includes(res.status) && n < TRIES) { const after = Number(res.headers.get("retry-after")); await wait(after > 0 ? Math.min(after, 30) * 1000 : n * 2000, signal); continue; }
-      if (!res.ok) throw new ModelError(res.status === 401 || res.status === 403 ? "the model refused the key" : res.status === 402 ? "the balance or the limit of the key is used up" : `the model answered with error ${res.status}`);
+      const status = res.statusCode!;
+      if ([429, 500, 502, 503, 504, 529].includes(status) && n < TRIES) { const after = Number(res.headers["retry-after"]); await wait(after > 0 ? Math.min(after, 30) * 1000 : n * (status === 429 ? 10_000 : 2000), signal); continue; }
+      if (status !== 200) throw new ModelError(status === 401 || status === 403 ? "the model refused the key" : status === 402 ? "the balance or the limit of the key is used up" : `the model answered with error ${status}`);
       try {
         const a: Answer = flowing(res) ? whole(text) : JSON.parse(text), one = a.choices?.[0]; used.in += Number(a.usage?.prompt_tokens) || 0; used.out += Number(a.usage?.completion_tokens) || 0;
         if (one?.finish_reason === "length") throw new ModelError("the answer of the model was cut off");

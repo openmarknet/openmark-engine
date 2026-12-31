@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createApi } from "./api.ts";
 import { openDb } from "./db.ts";
 import { entryOf, publish, withdraw } from "./library.ts";
+import { publishOwn } from "./own.ts";
 import { InputError, LIMITS, sha256, signingKey, type SourceFile } from "./manifest.ts";
 import { connect, settings } from "./model.ts";
 import { review, type Kind } from "./review.ts";
@@ -16,7 +17,7 @@ import { Orders, shop } from "./orders.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url)), KEY = process.env.OPENMARK_SIGNING_KEY ?? join(ROOT, "data", "signing.pem");
 const SKIP = new Set(["node_modules", ".git", "out", "cache", "artifacts", "dist", "build", "coverage", "target", "venv", ".venv"]);
-const KEEP = /(\.(sol|vy|py|go|rs|tsx?|jsx?|mjs|json|toml|ya?ml|txt|md|cfg|ini|env|pem)|^\.env.*|^go\.mod|^Dockerfile)$/;
+const KEEP = /(\.(sol|vy|yul|huff|eas|py|go|rs|tsx?|jsx?|mjs|json|toml|ya?ml|txt|md|cfg|ini|env|pem)|^\.env.*|^go\.mod|^Dockerfile)$/;
 
 /** Reads a project folder. Links are never followed, so a hostile repository cannot point us at other files. */
 export function readFolder(root: string): { files: SourceFile[]; skipped: number } {
@@ -100,7 +101,7 @@ export function verdict(r: { kind: "vulnerable" | "fixed"; checked: boolean; pro
 async function main([command, target, ...flags]: string[]) {
   if (command === "audit" && target) {
     const db = await openDb(), store = new Store(db, signingKey(KEY)), root = resolve(target), { files, skipped } = readFolder(root);
-    const report = await runOne(store, await store.account("local"), { name: basename(root), files }), n = report.findings.length;
+    const report = await runOne(store, await store.account("local"), { name: basename(root), files, ai: flags.includes("--ai") }), n = report.findings.length;
     console.log(`${report.name}: ${files.length} files read, ${skipped} skipped.\n${n} ${n === 1 ? "finding" : "findings"}. Score: ${report.score ?? "none"}.`);
     for (const c of report.components) if (c.withheld) console.log(`  ${c.name}: ${c.withheld}.`);
     console.log(`Report: ${save(report)}`);
@@ -132,6 +133,13 @@ async function main([command, target, ...flags]: string[]) {
       if (command === "withdraw") console.log(await withdraw(db, target) ? "The report is out of the library. A post that is already in Telegram stays there until somebody deletes it." : "This report was not in the library.");
       else { const given = Object.fromEntries(flags.map(f => /^--([a-z]+)=(.*)$/s.exec(f)?.slice(1) ?? [])); await publish(db, target, entryOf(given), given.by ?? "", given.logo ? readFileSync(given.logo) : undefined); console.log("The report is in the library."); }
     } finally { await db.close(); }
+  } else if (command === "send" && target) {
+    // Puts code of our own into the queue of the running engine. The audit stays in the database, so its report can be published with "own".
+    const db = await openDb(process.env.DATABASE_URL ?? join(ROOT, "data", "db")), store = new Store(db, signingKey(KEY)), root = resolve(target), { files, skipped } = readFolder(root);
+    try { const { id } = await store.submit(await store.account("OpenMark"), { name: basename(root), files, ai: flags.includes("--ai") }); console.log(`${files.length} files sent, ${skipped} skipped. The engine works on it now.\nAudit: ${id}`); } finally { await db.close(); }
+  } else if (command === "own" && target) {
+    const db = await openDb(process.env.DATABASE_URL ?? join(ROOT, "data", "db")), given = Object.fromEntries(flags.map(f => /^--([a-z]+)=(.*)$/s.exec(f)?.slice(1) ?? []));
+    try { if (!given.file) throw new InputError("Name the file with the answers: --file=..."); await publishOwn(db, new Store(db, signingKey(KEY)), target, JSON.parse(readFileSync(given.file, "utf8")), given.by ?? "", given.logo ? readFileSync(given.logo) : undefined); console.log("The report on our own code is in the library, with every answer."); } finally { await db.close(); }
   } else if (command === "orders") {
     const s = shop(); if ("missing" in s) throw new InputError(`There are no paid orders: ${s.missing}.`);
     const db = await openDb(process.env.DATABASE_URL ?? join(ROOT, "data", "db"));
@@ -141,10 +149,10 @@ async function main([command, target, ...flags]: string[]) {
     if ("missing" in pay && process.env.OPENMARK_PAY === "on") console.error(`There are no paid orders: ${pay.missing}.`);
     const server = createApi(store, { onSubmit: worker.kick, orders, app: process.env.OPENMARK_APP ? { origins: process.env.OPENMARK_APP.split(","), trustProxy: process.env.OPENMARK_PROXY === "1", insecure: process.env.OPENMARK_APP.startsWith("http://localhost") } : undefined }), port = Number(process.env.PORT ?? 4180);
     server.listen(port, process.env.HOST ?? "127.0.0.1", () => console.log(`OpenMark is listening on port ${port}.`));
-    const stop = () => { server.close(async () => { await watching?.stop(); await worker.stop(); await db.close(); process.exit(0); }); server.closeIdleConnections(); };
+    const stop = () => { const done = worker.stop(); server.close(async () => { await watching?.stop(); await done; await db.close(); process.exit(0); }); server.closeIdleConnections(); };
     process.once("SIGINT", stop); process.once("SIGTERM", stop);
   } else {
-    console.log("audit <folder>            check a project and write a report\nbench                     run the sample contracts\nai-check                  measure the AI models on the sample contracts (costs money)\nkey <account> [--reviewer] make an API key\nkeys                      list the API keys, with their numbers and never the keys\ncancel-key <number>       cancel one key at once\norders                    list what has to be paid back\npublish <audit id> --slug= --project= --about= --kind=contract --category= --language= --origin=pick --by= [--logo=square.png]   show a public report in the library and on Telegram\nwithdraw <audit id>       take it out again\nserve                     start the API and one worker");
+    console.log("audit <folder> [--ai]     check a project and write a report, --ai asks the AI models too (costs money)\nbench                     run the sample contracts\nai-check                  measure the AI models on the sample contracts (costs money)\nkey <account> [--reviewer] make an API key\nkeys                      list the API keys, with their numbers and never the keys\ncancel-key <number>       cancel one key at once\norders                    list what has to be paid back\npublish <audit id> --slug= --project= --about= --kind=contract --category= --language= --origin=pick --by= [--logo=square.png]   show a public report in the library and on Telegram\nwithdraw <audit id>       take it out again\nserve                     start the API and the worker");
     process.exitCode = command ? 1 : 0;
   }
 }

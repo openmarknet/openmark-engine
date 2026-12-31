@@ -5,7 +5,7 @@ import { isIPv6 } from "node:net";
 // The visitor's side of the engine: the app at app.openmark.net sends code without an account.
 // A random secret in a cookie the page itself cannot read is the only way back to a result.
 export type GuestDoor = { origins: string[]; trustProxy?: boolean; insecure?: boolean };
-export const GUEST = { days: 30, waiting: 4, kept: 20, keptWallet: 200, line: 40, perHour: 20, projects: 6, requests: 240, waitingHere: 6, ai: 3, open: 30, orders: 20 };
+export const GUEST = { days: 30, waiting: 4, kept: 20, keptWallet: 200, line: 40, perHour: 20, projects: 6, requests: 240, waitingHere: 6, ai: 3, aiLines: 500, open: 30, orders: 20 };
 const COOKIE = "om_guest";
 
 export const newSecret = () => `omg_${randomBytes(32).toString("base64url")}`;

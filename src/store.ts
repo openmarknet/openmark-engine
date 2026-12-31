@@ -22,7 +22,7 @@ const AI_A_DAY = Math.max(0, Number(process.env.OPENMARK_AI_PER_DAY ?? 10) || 0)
 const j = JSON.stringify, MAX_WAITING = 20, MAX_ATTEMPTS = 3, MAX_KEPT = 500, MAX_PACKAGES = 10_000, MAX_DETAIL = 2000;
 export const HOLD_DAYS = 90, PROOF_DAYS = 90, OPEN_ACCOUNT = "public projects";
 /** So long may one worker hold an audit. It has to be longer than auditTime (worker.ts). */
-const LEASE_MINUTES = 20;
+export const LEASE_MINUTES = 35;
 export const NOTICE = "This report says what was checked and what was found on one date. It is not a guarantee that the code is safe, and it is not legal or financial advice.";
 
 export class Store {
@@ -153,17 +153,17 @@ export class Store {
     });
   }
 
-  /** Takes the oldest waiting audit of the address or account that has waited longest for its turn, so nobody can block the rest, also not with a new cookie for every audit. Several workers can ask at once, and a job whose worker died comes back after LEASE_MINUTES. */
-  async claim(): Promise<Job | null> {
+  /** Takes the oldest waiting audit of the address or account that has waited longest for its turn, so nobody can block the rest, also not with a new cookie for every audit. Several workers can ask at once, and a job whose worker died comes back after LEASE_MINUTES. `quick` leaves out the audits with an AI review, which can take half an hour. */
+  async claim(quick = false): Promise<Job | null> {
     await this.db.query("update audit set status = 'failed', error = 'The audit stopped several times.', finished_at = now(), lease = null where status = 'running' and lease_until < now() and attempts >= $1", [MAX_ATTEMPTS]);
     await this.db.query("delete from audit_file f using audit a, account g where a.id = f.audit_id and g.id = a.account_id and g.app and a.status = 'failed'");
     // Only the time of the last turn goes along to the database, never the address behind it.
     await this.tidy(); const known = [...this.line.waiting].filter(([id]) => !id.startsWith("place"));
     const [a] = await this.db.query(`update audit set status = 'running', attempts = attempts + 1, lease = gen_random_uuid(), lease_until = now() + interval '${LEASE_MINUTES} minutes'
-      where id = (select q.id from audit q left join unnest($2::uuid[], $3::float8[]) as t(id, at) on t.id = q.id where (status = 'queued' or (status = 'running' and lease_until < now())) and attempts < $1
+      where id = (select q.id from audit q left join unnest($2::uuid[], $3::float8[]) as t(id, at) on t.id = q.id where (status = 'queued' or (status = 'running' and lease_until < now())) and attempts < $1 and not ($4::boolean and ai)
         and not exists (select 1 from audit p where p.id = q.previous_id and p.status in ('queued', 'running'))
         order by q.paid desc, case when t.id is not null then to_timestamp(t.at / 1000) else (select max(coalesce(o.finished_at, o.lease_until)) from audit o where o.account_id = q.account_id and o.status <> 'queued') end nulls first, created_at limit 1 for update of q skip locked)
-      returning id, lease, origin, manifest, ai, paid, attempts, previous_id, repo_id, repo_path`, [MAX_ATTEMPTS, known.map(([id]) => id), known.map(([, from]) => this.line.turns.get(Line.key(from)) ?? null)]);
+      returning id, lease, origin, manifest, ai, paid, attempts, previous_id, repo_id, repo_path`, [MAX_ATTEMPTS, known.map(([id]) => id), known.map(([, from]) => this.line.turns.get(Line.key(from)) ?? null), quick]);
     if (!a) return null;
     this.line.serve(a.id);
     if (a.ai && !a.paid && a.attempts > 1) await this.db.query("insert into ai_use default values"); // Another try asks the AI again
@@ -174,8 +174,8 @@ export class Store {
   private async earlier(a: Row): Promise<Saved[]> {
     const id = a.previous_id ?? (a.repo_id && (await this.db.query("select id from audit where repo_id = $1 and repo_path is not distinct from $2 and status = 'done' and id <> $3 order by finished_at desc, id desc limit 1", [a.repo_id, a.repo_path, a.id]))[0]?.id); if (!id) return [];
     const saved = (await this.db.query("select body from attack where audit_id = $1 order by n", [id])).map(r => r.body as Saved), found = await this.db.query("select rule, path, proof, state from finding where audit_id = $1 and proof->>'environment' = 'stress test' and proof->>'result' = 'exploit works'", [id]);
-    const fits = (f: Row, s: Saved) => f.rule === STRESS_RULES[s.rule].rule && f.path === s.path && f.proof.name === s.contract, kept = saved.filter(s => !found.some(f => f.state === "invalid" && fits(f, s)));
-    for (const f of found) if (f.state !== "invalid" && !saved.some(s => fits(f, s))) { const rule = (Object.keys(STRESS_RULES).map(Number) as Saved["rule"][]).find(n => STRESS_RULES[n].rule === f.rule); if (rule) kept.push({ rule, path: f.path, contract: f.proof.name, play: null }); }
+    const fits = (f: Row, s: Saved) => f.proof.rule === STRESS_RULES[s.rule].rule && f.path === s.path && f.proof.name === s.contract, kept = saved.filter(s => !found.some(f => f.state === "invalid" && fits(f, s)));
+    for (const f of found) if (f.state !== "invalid" && !saved.some(s => fits(f, s))) { const rule = (Object.keys(STRESS_RULES).map(Number) as Saved["rule"][]).find(n => STRESS_RULES[n].rule === f.proof.rule); if (rule) kept.push({ rule, path: f.path, contract: f.proof.name, play: null }); }
     return kept;
   }
 
@@ -343,7 +343,7 @@ const PLAIN = [`${N} files? read, ${N} rules, version \\d+`, `version [\\d.]+, $
   `${N} passed, ${N} failed`, `${N} contracts? attacked in ${N} random runs`, `${N} tokens? bought and sold, ${N} owner powers? seen`, `${N} files? read, ${N} claims? made, ${N} refuted by the AI skeptic`, `${N} serious leads? attacked, ${N} attacks? tried, ${N} worked`, `${N} of ${N} deliberate mistakes? (?:was|were) noticed by the project's own tests`, "(?:exploit works|exploit fails)(?=,|$)",
   "The tool stopped before it finished, so its part was not checked\\.", "The AI review stopped before it finished, so its part was not checked\\.", "The tests of the project did not build or did not finish in 20 seconds\\.",
   "(?:Still works|No longer works): (?:the attack|an attack|all|[\\d,]+ of)[\\w\\s,]*", "Could not be repeated(?:: [\\w\\s]+)?",
-  "Not run\\. (?:There is no Solidity code in this project|There is no token in this project|There is no contract to deploy|The code did not compile|The project came without Foundry tests|No AI model is connected yet|It was not chosen for this audit|There is no code apart from tests, or the files are too large|Nobody has written an attack for this code yet|Compiling or running submitted code needs the sandbox, which is not set up yet)\\.?"].map(p => new RegExp(`^${p}`));
+  "Not run\\. (?:There is no Solidity code in this project(?: apart from tests)?|There is no token in this project|There is no contract to deploy|The code did not compile|The project came without Foundry tests|No AI model is connected yet|It was not chosen for this audit|There is no code apart from tests, or the files are too large|Nobody has written an attack for this code yet|Compiling or running submitted code needs the sandbox, which is not set up yet)\\.?"].map(p => new RegExp(`^${p}`));
 /** A tool in a held report: status and counts. Its full words name files and functions, and those point at a finding that is still private. "Left out: " stays, because a check with gaps must not read as a complete one. */
 const REAL_CHAIN = "A contract can behave differently on a real chain than in a test"; // Says nothing about this project, so it may stay
 function closedTool(t: Row): Row {
@@ -358,11 +358,13 @@ export const holdEnds = (report: Row) => new Date(report.finishedAt).getTime() +
  *  A Critical or High without a proof or a reviewer's yes stays closed after that too. It is marked "unproven" from the first day, so nobody reads a suspicion as a fact. */
 export function publicReport(report: Row, now: number): Row {
   const until = holdEnds(report), role = (h: Row) => ({ ...h, actor: String(h.actor).split(":")[0] });
+  // An attack of our own test worked. It is said without the place, so nobody reads "not proven" next to it.
+  const attacked = (f: Row) => f.proof?.result === "exploit works";
   const closed = (f: Row) => ({ id: f.id, component: f.component, severity: f.severity, state: f.state, open: isOpen(f as any) });
-  if (now >= until) return { ...report, findings: report.findings.map((f: Row) => needsProof(settled(f, f.history) as any) ? { ...closed(f), unproven: true } : { ...f, history: f.history.map(role) }) };
+  if (now >= until) return { ...report, findings: report.findings.map((f: Row) => needsProof(settled(f, f.history) as any) ? { ...closed(f), unproven: true, ...(attacked(f) && { attacked: true }) } : { ...f, history: f.history.map(role) }) };
   const grave = (f: Row) => isSerious(f as any) || f.severity === "medium", hot = new Set(report.findings.filter(grave).map((f: Row) => `${f.path}\0${f.line}`));
   // A small finding on the same line as a serious one would point at it, so it is held too. Others show their own line only.
   const held = (f: Row) => grave(f) || hot.has(`${f.path}\0${f.line}`), ownLine = (f: Row) => f.evidence.split("\n").find((l: string) => l.startsWith(`${f.line}  `)) ?? "";
   // The owner powers name the same functions as the findings, so they wait as long.
-  return { ...report, tokens: [], tools: (report.tools ?? []).map(closedTool), findings: report.findings.map((f: Row) => held(f) ? needsProof(settled(f, f.history) as any) ? { ...closed(f), unproven: true } : { ...closed(f), heldUntil: new Date(until).toISOString() } : { ...f, evidence: ownLine(f), history: f.history.map((h: Row) => ({ ...role(h), reason: null })) }) };
+  return { ...report, tokens: [], tools: (report.tools ?? []).map(closedTool), findings: report.findings.map((f: Row) => held(f) ? needsProof(settled(f, f.history) as any) ? { ...closed(f), unproven: true, ...(attacked(f) && { attacked: true }) } : { ...closed(f), heldUntil: new Date(until).toISOString() } : { ...f, evidence: ownLine(f), history: f.history.map((h: Row) => ({ ...role(h), reason: null })) }) };
 }

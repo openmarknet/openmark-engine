@@ -16,7 +16,7 @@ function opinion(o: Row): string {
 
 function finding(f: Row): string {
   if (f.heldUntil) return `<section class="box"><h3>${cap(e(f.severity))} finding in ${e(f.component)}</h3><p class="q">Status: ${e(f.state)}. The details stay private until ${day(f.heldUntil)}, so the owner has time to fix it.</p></section>`;
-  if (f.unproven) return `<section class="box"><h3>${cap(e(f.severity))} finding in ${e(f.component)}</h3><p class="q">Status: ${e(f.state)}. The details are not public, because this finding has no proof and no reviewer has confirmed it.</p></section>`;
+  if (f.unproven) return `<section class="box"><h3>${cap(e(f.severity))} finding in ${e(f.component)}</h3><p class="q">Status: ${e(f.state)}. The details are not public, because ${f.attacked ? "an attack worked in our test and only the owner may read how" : "this finding has no proof and no reviewer has confirmed it"}.</p></section>`;
   const gain = f.delta > 0 ? ` Fixing it would raise this part's score by ${e(f.delta)}.` : "";
   return `<section class="box"><h3>${e(f.title)}</h3><p class="q">${cap(e(f.severity))}. ${e(BASIS[f.basis])}. Status: ${e(f.state)}. ${e(f.path)}, line ${e(f.line)}.</p>${f.evidence ? `<pre tabindex="0">${e(f.evidence)}</pre>` : ""}<p>${e(f.fix)}${gain}</p>${f.review?.steps?.length ? `<ol>${f.review.steps.map((s: string) => `<li>${e(s)}</li>`).join("")}</ol><p>${e(f.review.gain)}</p>` : ""}${f.review ? `<p class="q">${e(opinion(f.review))}</p>` : ""}${f.proof ? `<p class="q">Proof: <code>${e(f.proof.name)}</code></p>` : ""}</section>`;
 }

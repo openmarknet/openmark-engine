@@ -638,6 +638,13 @@ abstract contract Stress {
             back(base);
             if (again == rule) s = t;
         }
+        // An attack that also works without calling again inside the payment is told without it.
+        for (uint256 i; i < s.length; i++) if (s[i].kind == 1) {
+            s[i].kind = 0;
+            uint256 plain = run(s, skip);
+            back(base);
+            if (plain != rule) s[i].kind = 1;
+        }
         tell = true;
         uint256 held = address(stranger).balance;
         uint256 heldCoins = Coin(COIN).balanceOf(address(stranger));

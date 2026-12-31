@@ -6,7 +6,7 @@ import { Conflict, publicReport, settled } from "./store.ts";
 
 // Which finished reports are shown on the website and in the Telegram channel. Everybody reads this one list, so no place can show another score.
 // A report gets in only through a person with access to the server (cli.ts publish). There is no way in over the internet.
-export type Entry = { slug: string; project: string; about: string; kind: "contract" | "code"; category: string; language: string | null; network: string | null; origin: "pick" | "holder" | "paid" | "sponsor"; sponsor?: string };
+export type Entry = { slug: string; project: string; about: string; kind: "contract" | "code"; category: string; language: string | null; network: string | null; origin: "pick" | "holder" | "paid" | "sponsor" | "own"; sponsor?: string; notes?: [string, string][]; places?: [string, string][] };
 export const CATEGORIES = ["Savings", "Lending", "Exchange", "Payments", "Treasury", "Wallet", "Bridge", "Token", "Game", "AI agent", "App", "API", "Library", "Other"];
 const MOST = 500;
 
@@ -15,9 +15,12 @@ export function entryOf(b: Record<string, unknown>): Entry {
   const one = <T extends string>(key: string, list: readonly T[]) => { if (!list.includes(b[key] as T)) throw new InputError(`"${key}" must be one of: ${list.join(", ")}.`); return b[key] as T; };
   const slug = words("slug", 60); if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) throw new InputError(`"slug" may only hold small letters, digits and hyphens.`);
   if (["app", "api", "brand", "docs", "project", "report", "reports", "styles", "website"].includes(slug)) throw new InputError("This slug is already an address on reports.openmark.net.");
-  const origin = one("origin", ["pick", "holder", "paid", "sponsor"] as const), sponsor = words("sponsor", 80, origin === "sponsor");
+  const origin = one("origin", ["pick", "holder", "paid", "sponsor", "own"] as const), sponsor = words("sponsor", 80, origin === "sponsor");
   if (sponsor && origin !== "sponsor") throw new InputError("Only a sponsored report names a sponsor.");
-  return { slug, project: words("project", 60), about: words("about", 200, false), kind: one("kind", ["contract", "code"] as const), category: one("category", CATEGORIES), language: words("language", 30, false) || null, network: words("network", 30, false) || null, origin, ...(sponsor && { sponsor }) };
+  // notes: what a reader has to know about this code, in our own words. places: where exactly this code runs, as [name, address]. Both only for our own code, because for others we could not know it.
+  const pairs = (key: string, most: number, long: number) => { const v = b[key]; if (v === undefined) return undefined; if (origin !== "own" || !Array.isArray(v) || !v.length || v.length > most || !v.every(x => Array.isArray(x) && x.length === 2)) throw new InputError(`"${key}" does not fit.`); return v.map((x, i) => { const one = { [`${key} ${i + 1}, name`]: x[0], [`${key} ${i + 1}, text`]: x[1] }, [n, t] = Object.entries(one).map(([k, y], j) => { const s = String(y ?? "").trim(); if (!s || s.length > (j ? long : 80) || !s.isWellFormed() || /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/.test(s)) throw new InputError(`"${k}" must be plain text.`); return s; }); return [n, t] as [string, string]; }); };
+  const notes = pairs("notes", 8, 400), places = pairs("places", 8, 42); if (places?.some(([, at]) => !/^0x[0-9a-fA-F]{40}$/.test(at))) throw new InputError("A place needs the address of a contract.");
+  return { slug, project: words("project", 60), about: words("about", 200, false), kind: one("kind", ["contract", "code"] as const), category: one("category", CATEGORIES), language: words("language", 30, false) || null, network: words("network", 30, false) || null, origin, ...(sponsor && { sponsor }), ...(notes && { notes }), ...(places && { places }) };
 }
 
 /** Lets a report into the library. It refuses whatever our own rules do not allow in public. */

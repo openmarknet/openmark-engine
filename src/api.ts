@@ -14,7 +14,7 @@ import { reportHtml } from "./report.ts";
 import { STATES, type State } from "./score.ts";
 import { Busy, Conflict, Gone, holdEnds, publicReport, type Caller, type Store, type Submission } from "./store.ts";
 import { Gate } from "./worker.ts";
-import type { Orders } from "./orders.ts";
+import { tooLongForFreeAi, type Orders } from "./orders.ts";
 
 class HttpError extends Error { status: number; headers: Record<string, string>; constructor(status: number, message: string, headers = {}) { super(message); this.status = status; this.headers = headers; } }
 type GitNumbers = { repositories: number; stars: number; forks: number; changed: string | null };
@@ -24,7 +24,7 @@ async function gitNumbers(git: Git): Promise<GitNumbers> {
   return { repositories: list.length, stars: sum("stargazers_count"), forks: sum("forks_count"), changed: list.map(r => r.pushed_at).filter(d => typeof d === "string" && /^\d{4}-\d\d-\d\dT/.test(d)).sort().at(-1) ?? null };
 }
 type Page = { body: Buffer; zipped: Buffer; type: string };
-const gzip = promisify(gzipCallback), MAX_BODY = LIMITS.bytes * 1.5, MAX_UPLOADS = 12, MAX_UPLOADS_EACH = 2, SLOWEST = 8 * 1024, MAX_ANSWER_MS = 120_000, PER_MINUTE = 600;
+const gzip = promisify(gzipCallback), MAX_BODY = LIMITS.bytes * 1.5, MAX_UPLOADS = 6, MAX_UPLOADS_EACH = 2, SLOWEST = 8 * 1024, MAX_ANSWER_MS = 120_000, PER_MINUTE = 600;
 const ID = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
 const AUDIT = new RegExp(`^/v1/audits/${ID}(/report)?$`), MOVE = new RegExp(`^/v1/findings/${ID}/transitions$`), PUBLIC = new RegExp(`^/audits/${ID}(\\.json)?$`);
 const GUEST_AUDIT = new RegExp(`^/api/audits/${ID}(/report|/share)?$`), ORDER_ONE = new RegExp(`^/api/orders/${ID}(/quote)?$`), OPEN_REPORT = new RegExp(`^/api/public/${ID}(/owner|/open)?$`);
@@ -129,7 +129,7 @@ export function createApi(store: Store, options: { onSubmit?: () => void; now?: 
     return visit(req, res, path, method, door, from);
   }
   async function visit(req: IncomingMessage, res: ServerResponse, path: string, method: string, door: GuestDoor, from: From) {
-    if (path === "/api/ready" && method === "GET") return json(res, 200, { ready: true, sandbox: hasBox, ai: aiReady(), days: GUEST.days, kept: GUEST.kept, keptWallet: GUEST.keptWallet, perHour: GUEST.perHour, projects: true, orders: orders?.offer() ?? null });
+    if (path === "/api/ready" && method === "GET") return json(res, 200, { ready: true, sandbox: hasBox, ai: aiReady(), aiLines: GUEST.aiLines, days: GUEST.days, kept: GUEST.kept, keptWallet: GUEST.keptWallet, perHour: GUEST.perHour, projects: true, orders: orders?.offer() ?? null });
     if (path === "/api/key" && method === "GET") return json(res, 200, store.publicKey());
     // The list for the website and the Telegram sender. It is the same for everybody, so it is worked out at most every ten seconds.
     if (path === "/api/library" && method === "GET") {
@@ -174,6 +174,7 @@ export function createApi(store: Store, options: { onSubmit?: () => void; now?: 
         // The name and the parts of a public project come from us. A visitor must not write words onto somebody else's report.
         if (at) { delete (sent as any).repo; delete (sent as any).components; delete (sent as any).previous; }
         const { name, files, components, ai, previous } = submission(sent);
+        if (ai && tooLongForFreeAi(files)) throw new HttpError(422, `The free AI review takes up to ${GUEST.aiLines} lines of code. Start the audit without it.`);
         let project: Project | undefined;
         if (at) {
           const slow = projects.take(from, now());

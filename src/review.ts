@@ -15,10 +15,12 @@ export type Verdict = "stands" | "refuted" | "unsure";
 export type Opinion = { claimed?: Severity; steps?: string[]; gain?: string; reviewer: boolean; skeptic: Verdict | null; reason: string | null; judge?: Verdict; looks?: Look[] };
 export type Claim = { kind: Kind; path: string; line: number; severity: Severity; title: string; fix: string; opinion: Opinion };
 export type Lead = { id: string; path: string; line: number; title: string };
-export type Review = { claims: Claim[]; refuted: Claim[]; leads: Map<string, Opinion>; read: string[]; left: string[]; tests: number; invalid: number; overruled: number; judged: number; dropped: number };
+export type Review = { claims: Claim[]; refuted: Claim[]; leads: Map<string, Opinion>; read: string[]; left: string[]; tests: number; invalid: number; overruled: number; judged: number; dropped: number; late: number; unchecked: number; libraries: number };
 
 export const LIMITS = { call: 240_000, calls: 3, claims: 20, open: 40, leads: 30, once: 8 };
 const SEVERITIES = ["critical", "high", "medium", "low"] as const, TEST = /(^|\/)(tests?|scripts?|mocks?)\/|\.[ts]\.sol$/i;
+/** Code of others in the usual folders for it, such as lib/openzeppelin-contracts/contracts/. A folder "libs" of the project itself is read. */
+const LIBRARY = /^(node_modules\/|lib\/[^/]+\/(src|contracts)\/)/;
 const text = { type: "string" }, object = (properties: Record<string, object>) => ({ type: "object", additionalProperties: false, required: Object.keys(properties), properties }), list = (items: object) => ({ type: "array", items });
 export const REVIEW_SCHEMA = object({
   claims: list(object({ file: text, line: { type: "integer" }, code: text, kind: { type: "string", enum: Object.keys(KINDS) }, severity: { type: "string", enum: SEVERITIES }, title: text, steps: list(text), gain: text, fix: text, why: text })),
@@ -81,14 +83,20 @@ export function join(all: [Look, Claim[]][]): Claim[] {
   return [...out.values()].sort((a, b) => order.indexOf(a.opinion.claimed!) - order.indexOf(b.opinion.claimed!) || b.opinion.looks!.length - a.opinion.looks!.length);
 }
 
-export async function review(files: SourceFile[], leads: Lead[], model: Ask, ms = 750_000): Promise<Review> {
-  const signal = AbortSignal.timeout(ms), out: Review = { claims: [], refuted: [], leads: new Map(), read: [], left: [], tests: 0, invalid: 0, overruled: 0, judged: 0, dropped: 0 };
+/** How long a whole review may take. The readers get 60% of it, which is as long as one answer may take (ANSWER_MS). When the checks before it were slow, less time is left (AI_UNTIL in pipeline.ts). */
+export const REVIEW_MS = 1_500_000;
+
+export async function review(files: SourceFile[], leads: Lead[], model: Ask, ms = REVIEW_MS): Promise<Review> {
+  const signal = AbortSignal.timeout(ms), out: Review = { claims: [], refuted: [], leads: new Map(), read: [], left: [], tests: 0, invalid: 0, overruled: 0, judged: 0, dropped: 0, late: 0, unchecked: 0, libraries: 0 };
+  // The readers get a part of the time, so the skeptic and the judge always have some left. What is finished counts, even when another part comes too late.
+  const reading = AbortSignal.any([signal, AbortSignal.timeout(ms * 0.6)]);
   // An answer that broke off is asked for once more, so one bad connection does not cost the whole review.
-  const ask = async (role: Parameters<Ask>[0], content: string, schema: object, look?: Look) => { try { return await model(role, content, schema, signal, look); } catch (e) { if (signal.aborted || !(e instanceof ModelError && e.again)) throw e; return model(role, content, schema, signal, look); } };
+  const ask = async (role: Parameters<Ask>[0], content: string, schema: object, look?: Look) => { const until = look ? reading : signal; try { return await model(role, content, schema, until, look); } catch (e) { if (until.aborted || !(e instanceof ModelError && e.again)) throw e; return model(role, content, schema, until, look); } };
   // Comments never reach the models: they are the easiest place for an order. Keys are blanked, and line numbers stay as they are.
   const groups: { code: Map<string, string[]>; size: number }[] = [];
   for (const f of files.filter(f => f.path.endsWith(".sol"))) {
     if (TEST.test(f.path)) { out.tests++; continue; }
+    if (LIBRARY.test(f.path)) { out.libraries++; continue; }
     const lines = redact(blankComments(f.content, true)).split("\n").map(l => l.trimEnd()), size = lines.reduce((n, l) => n + l.length + 7, f.path.length + 20);
     let g = groups.at(-1); if (!g || g.size + size > LIMITS.call) { if (groups.length === LIMITS.calls || size > LIMITS.call) { out.left.push(f.path); continue; } groups.push(g = { code: new Map(), size: 0 }); }
     g.code.set(f.path, lines); g.size += size; out.read.push(f.path);
@@ -99,7 +107,8 @@ export async function review(files: SourceFile[], leads: Lead[], model: Ask, ms 
     const mine = leads.filter(l => code.has(l.path)).slice(0, LIMITS.leads);
     const question = `${source}\n\nWhat the tools reported:\n${mine.length ? JSON.stringify(mine.map(({ id, path, line, title }) => ({ id, file: path, line, title }))) : "nothing"}`;
     // Nobody sees what the others wrote, so one wrong idea cannot pull the rest along.
-    const answers = await Promise.all(LOOKS.map(async look => { const first = await ask("reviewer", question, REVIEW_SCHEMA, look), { claims, invalid } = readClaims(first, code); out.invalid += invalid; return { look, claims, leads: rows(first, "leads", 100) }; }));
+    const heard = await Promise.allSettled(LOOKS.map(async look => { const first = await ask("reviewer", question, REVIEW_SCHEMA, look), { claims, invalid } = readClaims(first, code); out.invalid += invalid; return { look, claims, leads: rows(first, "leads", 100) }; }));
+    const answers = heard.flatMap(h => h.status === "fulfilled" ? [h.value] : []), lost = heard.find(h => h.status === "rejected"); if (!answers.length) throw (lost as PromiseRejectedResult).reason; out.late += heard.length - answers.length;
     const every = join(answers.map(a => [a.look, a.claims])), claims = every.slice(0, LIMITS.open); out.dropped += every.length - claims.length;
     // A lead holds when one look can follow it. It is doubted only when a look says no and none says yes.
     const holds = new Map<string, boolean>(); for (const l of answers.flatMap(a => a.leads)) holds.set(String(l.id), holds.get(String(l.id)) === true || l.holds === true);
@@ -109,17 +118,21 @@ export async function review(files: SourceFile[], leads: Lead[], model: Ask, ms 
     if (!open.length) return;
     // A few claims at a time, side by side. With many at once a model thinks so long without a word that the connection is cut, and each claim gets less thought.
     const second: ReturnType<typeof readVerdicts> = new Map(), last: ReturnType<typeof readVerdicts> = new Map(), sets = Array.from({ length: Math.ceil(open.length / LIMITS.once) }, (_, n) => open.slice(n * LIMITS.once, (n + 1) * LIMITS.once));
-    await Promise.all(sets.map(async set => {
+    const ends = await Promise.allSettled(sets.map(async set => {
       const ids = new Set(set.map(o => o.id)), doubt = readVerdicts(await ask("skeptic", `${source}\n\nThe claims:\n${JSON.stringify(set)}`, DOUBT_SCHEMA), code, ids);
       const end = readVerdicts(await ask("judge", `${source}\n\nThe claims, each with what the skeptic says:\n${JSON.stringify(set.map(o => ({ ...o, skeptic: { verdict: doubt.get(o.id)!.verdict, reason: doubt.get(o.id)!.reason } })))}`, DOUBT_SCHEMA), code, ids);
       for (const id of ids) { second.set(id, doubt.get(id)!); last.set(id, end.get(id)!); }
     }));
+    const broke = ends.find(e => e.status === "rejected"); if (broke && !last.size) throw (broke as PromiseRejectedResult).reason;
+    // Nobody doubted these yet, so they are counted and not told.
+    out.unchecked += open.filter(o => !last.has(o.id)).length;
     claims.forEach((c, i) => {
+      if (!last.has(`C${i + 1}`)) return;
       const v = second.get(`C${i + 1}`)!, j = last.get(`C${i + 1}`)!, end = decide(v.verdict, j); Object.assign(c.opinion, { skeptic: v.verdict, judge: j.verdict, reason: j.reason ?? v.reason });
       if (end === "refuted" && v.verdict !== "refuted") out.judged++; if (end === "kept" && v.verdict === "refuted") out.overruled++;
       (end === "refuted" ? out.refuted : out.claims).push(c);
     });
-    for (const l of kept) { const v = second.get(l.id)!, j = last.get(l.id)!; out.leads.set(l.id, { reviewer: true, skeptic: v.verdict, judge: j.verdict, reason: j.reason ?? v.reason }); }
+    for (const l of kept) { if (!last.has(l.id)) continue; const v = second.get(l.id)!, j = last.get(l.id)!; out.leads.set(l.id, { reviewer: true, skeptic: v.verdict, judge: j.verdict, reason: j.reason ?? v.reason }); }
   }));
   return out;
 }

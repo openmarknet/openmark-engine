@@ -15,9 +15,9 @@ export type Manifest = {
 };
 export class InputError extends Error {}
 
-const LANGUAGE: Record<string, string> = { sol: "Solidity", vy: "Vyper", py: "Python", go: "Go", rs: "Rust", ts: "TypeScript", tsx: "TypeScript", js: "JavaScript", jsx: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", move: "Move", cairo: "Cairo", java: "Java", kt: "Kotlin", swift: "Swift", c: "C", h: "C", cpp: "C++", hpp: "C++", cs: "C#", php: "PHP", rb: "Ruby" };
+const LANGUAGE: Record<string, string> = { sol: "Solidity", vy: "Vyper", yul: "Yul", huff: "Huff", eas: "EVM assembly", py: "Python", go: "Go", rs: "Rust", ts: "TypeScript", tsx: "TypeScript", js: "JavaScript", jsx: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", move: "Move", cairo: "Cairo", java: "Java", kt: "Kotlin", swift: "Swift", c: "C", h: "C", cpp: "C++", hpp: "C++", cs: "C#", php: "PHP", rb: "Ruby" };
 const BUILD: Record<string, string> = { "foundry.toml": "Foundry", "hardhat.config.js": "Hardhat", "hardhat.config.ts": "Hardhat", "package.json": "npm", "pyproject.toml": "Python", "requirements.txt": "pip", "go.mod": "Go modules", "Cargo.toml": "Cargo" };
-export const LIMITS = { files: 2000, bytes: 8 * 1024 * 1024 };
+export const LIMITS = { files: 2000, bytes: 16 * 1024 * 1024 };
 
 export const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
@@ -82,10 +82,11 @@ function dependenciesOf({ path, content }: SourceFile) {
 }
 
 function defaultComponents(files: SourceFile[]): ComponentSpec[] {
-  const contracts: string[] = [], services: string[] = [];
-  for (const { path } of files) { const l = languageOf(path); if (l === "Solidity" || l === "Vyper" || l === "Move" || l === "Cairo") contracts.push(path); else if (l) services.push(path); }
+  const contracts: string[] = [], low: string[] = [], services: string[] = [];
+  for (const { path } of files) { const l = languageOf(path); if (l === "Solidity" || l === "Vyper" || l === "Move" || l === "Cairo") contracts.push(path); else if (l === "Yul" || l === "Huff" || l === "EVM assembly") low.push(path); else if (l) services.push(path); }
   const out: ComponentSpec[] = [];
   if (contracts.length) out.push({ name: "Contracts", type: "smart contract", paths: contracts });
+  if (low.length) out.push({ name: "Yul and assembly", type: "smart contract", paths: low });
   if (services.length) out.push({ name: "Services", type: "off-chain service", paths: services });
   return out;
 }

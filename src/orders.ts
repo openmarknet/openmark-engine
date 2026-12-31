@@ -4,6 +4,7 @@
 import { randomBytes } from "node:crypto";
 import type { Db, Row, Tx } from "./db.ts";
 import { describeError } from "./db.ts";
+import { GUEST } from "./guest.ts";
 import { InputError, type ComponentSpec, type SourceFile } from "./manifest.ts";
 import { aiReady } from "./model.ts";
 import { amountIn, coins, plain, readRate, USD, type Coin } from "./money.ts";
@@ -37,15 +38,17 @@ export function shop(env: NodeJS.ProcessEnv = process.env): Shop | { missing: st
 
 const TEST = /(^|\/)(tests?|scripts?|mocks?)\/|\.[ts]\.sol$/i;
 /** Lines with code in the contracts. Comments, empty lines and tests cost nothing. left: files the AI review could not take, worked out as review.ts does it. */
-export function measure(files: SourceFile[]): { lines: number; left: string[] } {
-  let lines = 0; const groups: number[] = [], left: string[] = [];
+export function measure(files: SourceFile[]): { lines: number; signs: number; left: string[] } {
+  let lines = 0, signs = 0; const groups: number[] = [], left: string[] = [];
   for (const f of files.filter(f => f.path.endsWith(".sol") && !TEST.test(f.path))) {
-    const all = redact(blankComments(f.content, true)).split("\n").map(l => l.trimEnd()), size = all.reduce((n, l) => n + l.length + 7, f.path.length + 20); lines += all.filter(l => l.trim()).length;
+    const all = redact(blankComments(f.content, true)).split("\n").map(l => l.trimEnd()), size = all.reduce((n, l) => n + l.length + 7, f.path.length + 20); lines += all.filter(l => l.trim()).length; signs += size;
     if (!groups.length || groups.at(-1)! + size > READ.call) { if (groups.length === READ.calls || size > READ.call) { left.push(f.path); continue; } groups.push(0); }
     groups[groups.length - 1]! += size;
   }
-  return { lines, left };
+  return { lines, signs, left };
 }
+/** The free AI review costs us money, so it takes small projects only. Very long lines count too. */
+export const tooLongForFreeAi = (files: SourceFile[]) => { const { lines, signs } = measure(files); return lines > GUEST.aiLines || signs > GUEST.aiLines * 160; };
 
 type Event = { kind: "paid" | "back"; tx: string; index: number; ref: string; payer: string; currency: string; amount: bigint; block: number };
 /** Reads one event of the contract. Anything that does not look exactly like one stops the reading, because a guess about money is worse than a pause. */
