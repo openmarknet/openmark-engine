@@ -2,7 +2,7 @@
 
 The engine behind [OpenMark](https://openmark.net) reads a software project, attacks it in a closed sandbox and writes a signed report. The report states what was checked, what was proven and what was left out. Smart contracts written in Solidity are supported first.
 
-No outside expert has audited this engine yet. A report is a record of the checks that ran on one version of the code, and it does not guarantee that the code has no other weakness.
+A report is a record of the checks that ran on one version of the code, and it does not guarantee that the code has no other weakness.
 
 ## What it checks
 
