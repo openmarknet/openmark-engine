@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { buildManifest, type SourceFile } from "../src/manifest.ts";
-import { audit } from "../src/pipeline.ts";
+import { joinProven, audit } from "../src/pipeline.ts";
 import { contract } from "./ours.ts";
 import { amount, functionLine, hasBox, readStress, stress } from "../src/sandbox.ts";
 
@@ -66,13 +66,13 @@ box("a project whose tests never end is stopped, and the rest is still checked",
   assert.notEqual(r.components[0]!.level, "C"); assert.equal(row(r, "stress test").status, "done", JSON.stringify(r.tools));
 });
 box("a contract that cannot be tried is named with the reason", async () => {
-  const r = await send([file("A.sol", `${HEAD}library L { function f(uint256[] storage a) external { a.push(1); } } contract N { uint256[] a; function g() external { L.f(a); } } contract P { constructor(uint256[] memory) {} function s() external {} } contract R { constructor() { revert(); } function s() external {} } abstract contract Q { function z() external virtual; }`)]);
+  const r = await send([file("A.sol", `${HEAD}library L { function f(uint256[] storage a) external { a.push(1); } } contract N { uint256[] a; function g() external { L.f(a); } } contract P { constructor(function() external) {} function s() external {} } contract R { constructor() { revert(); } function s() external {} } abstract contract Q { function z() external virtual; }`)]);
   const d = row(r, "stress test"); assert.equal(d.status, "skipped", JSON.stringify(d)); for (const w of [/N \(needs a library/, /P \(needs start values/, /R \(did not accept/]) assert.match(d.detail, w); assert.doesNotMatch(d.detail, /Q/); assert.equal(r.components[0]!.level, "D");
 });
 box("the finding points at the function and tells the steps, and a second run uses the saved answer", async () => {
   const kept = new Map<string, unknown>(), cache = { get: async (k: string) => kept.get(k), put: async (k: string, v: unknown) => { kept.set(k, v); } }, files = [file("Bank.sol", ours("bank").content)];
-  const r = await send(files, cache), f = r.findings.find(x => x.rule === "stranger-profit")!, again = await send(files, cache);
-  assert.equal(f.line, 11); assert.equal(f.basis, "tool_only"); assert.equal(f.state, "candidate"); assert.deepEqual(f.proof!.steps, ["A saver calls deposit() and pays 1 ETH.", "The attacker calls deposit() and pays 1 ETH.", "The attacker calls withdraw(), then calls again while the contract is still paying.", "The attacker now has 1 ETH more than at the start."]);
+  const r = await send(files, cache), f = r.findings.find(x => x.rule === "reentrancy-eth")!, again = await send(files, cache);
+  assert.ok(!r.findings.some(x => x.rule === "stranger-profit"), "the same bug stands there twice"); assert.equal(f.line, 14); assert.equal(f.severity, "high"); assert.equal(f.basis, "tool_only"); assert.equal(f.state, "candidate"); assert.deepEqual(f.proof!.steps, ["A saver calls deposit() and pays 1 ETH.", "The attacker calls deposit() and pays 1 ETH.", "The attacker calls withdraw(), then calls again while the contract is still paying.", "The attacker now has 1 ETH more than at the start."]);
   assert.deepEqual(again.findings, r.findings);
 });
 
@@ -90,4 +90,14 @@ test("an answer that was tampered with is refused", () => {
 test("a run that the clock cut short says so, and only a real true counts", () => {
   const sent = new Map([["A.sol", "contract A { function f(uint a) external {} }"]]), one = { path: "A.sol", name: "A", tries: 5000, deposits: 0, calls: { f: 2 }, skipped: [], fns: ["f"], found: [] }, read = (more: object) => readStress(JSON.stringify({ own: null, tried: [{ ...one, ...more }], left: {}, wary: [] }), sent).tried[0]!;
   assert.equal(read({ short: true }).short, true); assert.equal(read({ short: false }).short, undefined); assert.equal(read({ short: "yes" }).short, undefined); assert.equal(read({}).tries, 5000);
+});
+box("a contract that wants lists and structs at its start is attacked too", async () => {
+  const code = `${HEAD}contract Split { struct Part { address who; uint16 share; string name; } Part[] parts; constructor(address owner_, Part[] memory list, address[] memory more) { require(owner_ != address(0) && more.length < 9); uint256 sum; for (uint256 i; i < list.length; i++) { require(list[i].who != address(0)); sum += list[i].share; parts.push(list[i]); } require(sum == 10000); } receive() external payable {} function out() external { payable(msg.sender).transfer(address(this).balance); } }`;
+  const r = await send([file("Split.sol", code)]); assert.equal(row(r, "stress test").status, "done", JSON.stringify(row(r, "stress test"))); assert.ok(r.findings.some(f => f.rule === "stranger-profit"));
+});
+test("a proof goes to a lead only when it is clear that both are the same bug", () => {
+  const files = [file("A.sol", "contract A {\nfunction take() external {\nmsg.sender.call('');\nx = 0;\n}\nfunction other() external {\nmsg.sender.call('');\n}\n}\n")], steps = ["The attacker calls take(), then calls again while the contract is still paying.", "The attacker now has 1 ETH more than at the start."];
+  const make = (told: string[], ...leads: [string, number][]) => { const m = new Map<string, any>([["hit", { rule: "stranger-profit", path: "A.sol", line: 2, severity: "high", proof: { name: "A", rule: "stranger-profit", result: "exploit works", environment: "stress test", steps: told } }], ...leads.map(([rule, line], i) => [`l${i}`, { rule, line, path: "A.sol", severity: "medium", proof: null }] as [string, any])]); joinProven(m, files); return m; };
+  const joined = make(steps, ["reentrancy-no-eth", 3]); assert.ok(!joined.has("hit")); assert.equal(joined.get("l0").proof.rule, "stranger-profit"); assert.equal(joined.get("l0").severity, "high");
+  for (const m of [make(["The attacker calls take()."], ["reentrancy-eth", 3]), make(steps, ["reentrancy-eth", 7]), make(steps, ["arbitrary-send-eth", 3]), make(steps, ["reentrancy-eth", 3], ["reentrancy-no-eth", 4]), make([steps[0]!, steps[0]!], ["reentrancy-eth", 3])]) assert.ok(m.has("hit"));
 });

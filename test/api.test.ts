@@ -85,7 +85,7 @@ test("odd input gets a clear answer, never a crash", async () => {
   for (const body of [{ name: "half \ud800", files: FILES }, { name: "x", files: [{ path: "a.sol", content: "\ud800" }] }, { name: "x", files: FILES, components: [{ name: "a\0", type: "token", paths: ["src/A.sol"] }] }]) assert.equal((await call("POST", "/v1/audits", A, body)).status, 422);
 });
 test("too large requests are refused", async () => {
-  const r = await call("POST", "/v1/audits", A, "x".repeat(13 * 1024 * 1024)).catch(() => ({ status: 413 })); assert.equal(r.status, 413);
+  const r = await call("POST", "/v1/audits", A, "x".repeat(25 * 1024 * 1024)).catch(() => ({ status: 413 })); assert.equal(r.status, 413);
   assert.equal((await call("GET", "/health")).status, 200);
 });
 test("lists come in pages without gaps, and waiting audits are limited", async () => {
@@ -222,10 +222,10 @@ test("the reading thread never loses its answer when many run at once", async ()
   assert.deepEqual(all.map(m => m.files[0]!.path), Array.from({ length: 60 }, (_, i) => `${i}.sol`));
 });
 // One High that a tool and a model agree on, in a public audit that did get analysed.
-const withHigh = async () => {
+const withHigh = async (proof: any = null) => {
   while (await workOnce(store));
   const id = (await call("POST", "/v1/audits", A, { name: "High", files: FILES, visibility: "public", authorized: true })).json.id, job = (await store.claim())!; assert.equal(job.id, id);
-  await store.finish(job, { tokens: [], attacks: [], tools: [], components: [{ name: "Contracts", type: "smart contract", files: 1, assessed: true, level: "D", withheld: null }], findings: [{ component: "Contracts", rule: "r", title: "secret title", severity: "high", basis: "tool_and_model", state: "candidate", path: "src/A.sol", line: 2, evidence: "2  secret evidence", fix: "secret fix", proof: null, review: null }] });
+  await store.finish(job, { tokens: [], attacks: [], tools: [], components: [{ name: "Contracts", type: "smart contract", files: 1, assessed: true, level: "D", withheld: null }], findings: [{ component: "Contracts", rule: "r", title: "secret title", severity: "high", basis: "tool_and_model", state: "candidate", path: "src/A.sol", line: 2, evidence: "2  secret evidence", fix: "secret fix", proof, review: null }] });
   const report = async () => (await call("GET", `/v1/audits/${id}/report`, A)).json, finding = (await report()).findings[0].id;
   const move = async (who: string, to: string) => assert.equal((await call("POST", `/v1/findings/${finding}/transitions`, who, { to, reason: "because" })).status, 200, to);
   return { id, report, move };
@@ -238,6 +238,11 @@ test("an unproven High keeps its details private after 90 days, until a reviewer
     await move(R, "confirmed"); assert.ok((await page()).includes("secret title"));
     await move(A, "accepted"); assert.ok((await page()).includes("secret title"));
   } finally { clock = Date.now(); }
+});
+test("a hidden finding says that an attack worked, and never where or how", async () => {
+  const { id } = await withHigh({ name: "secret name", rule: "stranger-profit", result: "exploit works", environment: "stress test", steps: ["secret step"] }), json = (await call("GET", `/audits/${id}.json`)), html = (await call("GET", `/audits/${id}`)).text;
+  assert.deepEqual(json.json.findings.map((f: any) => [f.unproven, f.attacked, f.path]), [[true, true, undefined]]); assert.ok(!(json.text + html).includes("secret")); assert.match(html, /an attack worked in our test/);
+  assert.equal((await call("GET", `/audits/${(await withHigh()).id}.json`)).json.findings[0].attacked, undefined);
 });
 test("an owner's answer does not undo what a reviewer confirmed", async () => {
   const { report, move } = await withHigh(), score = async () => (await report()).score;

@@ -9,6 +9,7 @@ import { createApi } from "../src/api.ts";
 import { openDb, type Db } from "../src/db.ts";
 import { entryOf, library, publish, withdraw } from "../src/library.ts";
 import { signingKey } from "../src/manifest.ts";
+import { publishOwn } from "../src/own.ts";
 import { Store } from "../src/store.ts";
 import { workOnce } from "../src/worker.ts";
 
@@ -55,6 +56,18 @@ test("versions of one project stand together, and nobody else can use its name",
 test("the words of an entry are checked", () => {
   for (const more of [{ slug: "A b" }, { slug: "" }, { project: "" }, { project: "a\u202eb" }, { about: "x".repeat(201) }, { kind: "token" }, { category: "Casino" }, { origin: "test" }, { origin: "sponsor" }, { sponsor: "Acme" }]) assert.throws(() => entry(more), /must|Only|may/, JSON.stringify(more));
   assert.equal(entry({ origin: "sponsor", sponsor: "Acme" }).sponsor, "Acme");
+});
+test("our own code needs an answer to every single point, and the answers are public", async () => {
+  const id = await done({ visibility: "private", authorized: false }, LEAK, "script/deploy.ts"), found = (await store.report(id)).findings as any[]; assert.ok(found.length > 0);
+  const notes = [["The owner can take out all money", "Whoever pays there trusts the owner."]], places = [["Bank", `0x${"aB".repeat(20)}`]], file = (answers: any[], more = {}) => ({ entry: { ...words, slug: "ours", kind: "code", notes, places, ...more }, answers });
+  const all = found.map(f => ({ rule: f.rule, path: f.path, line: f.line, state: "invalid", reason: "This is a key that was made only for this test." }));
+  const held = async (f: any, why: RegExp) => { await assert.rejects(publishOwn(db, store, id, f, "OpenMark"), why); assert.equal(await store.access(id, null), null, "nothing became public"); assert.ok((await store.report(id)).findings.every((x: any) => x.state !== "invalid"), "no point was moved"); };
+  await held(file(all.slice(1)), /Without an answer/); await held(file([...all, { ...all[0], line: 999 }] as any[]), /Without a finding/); await held(file([...all, all[0]]), /same point/);
+  await held(file(all.map(x => ({ ...x, reason: "No." }))), /reason/); await held(file(all.map(x => ({ ...x, state: "fixed" }))), /decision/); await assert.rejects(publishOwn(db, store, id, file(all) as any, " "), /who answers/);
+  await publishOwn(db, store, id, file(all) as any, "OpenMark"); const p = (await library(db, Date.now())).find(x => x.slug === "ours")! as any;
+  assert.equal(p.origin, "own"); assert.deepEqual(p.notes, notes); assert.deepEqual(p.places, places); assert.ok((await store.report(id)).findings.every((f: any) => f.history.at(-1).reason === all[0]!.reason)); assert.ok(!JSON.stringify(p).includes(KEY));
+  for (const more of [{ places: [["Bank", "0x12"]] }, { places: [["Bank", "javascript:alert(1)"]] }, { notes: [["a"]] }, { notes: [["a\u202e", "b"]] }]) assert.throws(() => entry({ origin: "own", ...more }), /must|needs|fit/, JSON.stringify(more));
+  assert.throws(() => entry({ notes }), /fit/, "only our own code carries notes"); await assert.rejects(publishOwn(db, store, await done(project(90)), file([]) as any, "OpenMark"), /not an audit of our own/);
 });
 test("everybody can read the list, and nobody can write to it over the internet", async () => {
   const server = createApi(store, { app: { origins: ["https://app.test"], trustProxy: true } }); await new Promise<void>(r => server.listen(0, "127.0.0.1", r)); const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/library`;

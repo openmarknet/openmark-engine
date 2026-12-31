@@ -166,10 +166,19 @@ test("an answer about deliberate mistakes that was tampered with is refused", ()
   assert.deepEqual(readBroken(JSON.stringify(good), sent).done, [{ path: "src/Till.sol", line: 5, fn: "put", kind: "sum", noticed: true }]);
   for (const bad of [null, { ...good, done: [{ ...one, path: "x" }] }, { ...good, done: [{ ...one, kind: "toString" }] }, { ...good, done: [{ ...one, at: -1 }] }, { ...good, done: [{ ...one, noticed: "yes" }] }, { ...good, done: [] }, { ...good, why: "<b>" }, { ...good, places: "9" }]) assert.throws(() => readBroken(JSON.stringify(bad), sent), /no sense/);
 });
-box("the audit tells what the attacks and the deliberate mistakes showed, and neither changes a lead", async () => {
+box("the audit tells what the attacks and the deliberate mistakes showed, and an attack that proves a lead stands with it", async () => {
   const none = { get: async () => undefined, put: async () => {} }, run = (f: SourceFile[]) => audit(f, buildManifest(f), "submission", none), tool = (r: Awaited<ReturnType<typeof run>>, n: string) => r.tools.find(t => t.tool === n)!;
   const r = await run([{ path: "src/Vaulted.sol", content: HEAD + hidden(false) }]), attacks = tool(r, "attack attempts"), hit = r.findings.filter(f => f.proof?.result === "exploit works");
   assert.match(attacks.detail, /^\d+ serious leads? attacked, \d+ attacks tried, [1-9]\d* worked/); assert.equal(hit.length, 1, JSON.stringify(hit)); assert.equal(hit[0]!.basis, "tool_only"); assert.ok(r.attacks.length); assert.match(tool(r, "deliberate mistakes").detail, /^Not run\. The project came without/);
-  const leads = r.findings.filter(f => f.severity === "high" && !f.proof); assert.ok(leads.length); assert.ok(leads.every(f => f.state === "candidate" && f.basis === "tool_only"));
+  // The lead and the attack are one bug, so they are one finding. It has the proof now, and is still not called confirmed.
+  assert.match(hit[0]!.rule, /^reentrancy-/); assert.equal(hit[0]!.state, "candidate"); assert.ok(!r.findings.some(f => f.rule === "stranger-profit"));
   const t = await run(till(false)), row = tool(t, "deliberate mistakes"); assert.match(row.detail, /^0 of \d+ deliberate mistakes were noticed by the project's own tests\. Not noticed: Till\.sol line \d+ \(/); assert.ok(!t.findings.some(f => /deliberate|noticed/.test(f.title)));
+});
+
+const ASM: SourceFile[] = [{ path: "src/V.eas", content: "push 1\nstop\n" }, { path: "test/V.t.sol", content: 'pragma solidity ^0.8.24;\ncontract VTest { address o; function pay(address payable a) public { require(tx.origin == o); a.transfer(address(this).balance); } function testFile() public pure { require(false); } }\n' }];
+box("a project in assembly is not judged by its tests, and tests sent alone still are", async () => {
+  const none = { get: async () => undefined, put: async () => {} }, r = await audit(ASM, buildManifest(ASM), "submission", none);
+  assert.deepEqual(r.findings, []); for (const t of r.tools.filter(t => !["text checks", "exploit proof"].includes(t.tool))) assert.deepEqual([t.tool, t.status, t.detail], [t.tool, "skipped", t.tool === "AI review" ? t.detail : "Not run. There is no Solidity code in this project apart from tests."]);
+  assert.ok(r.components.every(c => !c.assessed && c.level === null)); assert.ok(r.components.some(c => c.withheld === "it holds only tests, and those are not judged"));
+  const alone = await audit([ASM[1]!], buildManifest([ASM[1]!]), "submission", none); assert.ok(alone.findings.some(f => f.rule === "tx-origin"), "without other code the tests are the project");
 });

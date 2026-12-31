@@ -129,7 +129,14 @@ test("the files of a project are chosen by one rule", async () => {
   const blob = (path: string, size = 1, mode = "100644") => ({ path, size, mode, type: "blob", sha: "x" }), names = (l: { path: string }[]) => l.map(x => x.path);
   assert.deepEqual(names(pick([blob("a.sol"), blob("b.rs"), blob("c.md"), blob(".github/x.js"), blob("node_modules/y.js"), blob("l.py", 1, "120000")], "")), ["a.sol", "b.rs"]);
   assert.deepEqual(names(pick([blob("src/a.sol"), blob("src2/b.sol"), blob("src/x/c.sol")], "src")), ["src/a.sol", "src/x/c.sol"]);
-  assert.deepEqual(names(pick([blob("a.sol"), blob("big.js", 9e6)], "")), ["a.sol"]);
+  assert.deepEqual(names(pick([blob("a.sol"), blob("big.js", 17e6)], "")), ["a.sol"]);
   assert.deepEqual(repoRef({ owner: "a", repo: "b.c" }), { owner: "a", repo: "b.c", ref: "HEAD", path: "" });
+  assert.deepEqual(names(pick([blob("t.sol"), blob("a.yul", 6e6), blob("b.eas", 14e6)], "")), ["t.sol", "a.yul", "b.eas"], "one test file never stands for a project in Yul");
   hub.asked.length = 0; await verify(repoRef({ ...AT, ref: "main" }), FILES, git); await verify(repoRef({ ...AT, ref: "v1" }), FILES, git); assert.ok(hub.asked.every(p => p.startsWith("/repos/"))); assert.ok(hub.asked.includes("/repos/Acme/Bank/commits/heads/main"));
+});
+test("a project with the newer, longer names for its files is compared too", async () => {
+  const long = "b".repeat(64), files = [{ path: "src/V.yul", content: "object \"V\" { code { } }\n" }]; let sha = blobHash(files[0]!.content, true); assert.equal(sha.length, 64);
+  const newer: Git = async path => ({ status: 200, text: /\/commits\//.test(path) ? long : JSON.stringify(path.includes("/git/trees/") ? { tree: [{ path: "src/V.yul", type: "blob", mode: "100644", sha, size: 26 }] } : { id: 5, full_name: "acme/new", private: false }) });
+  assert.equal((await verify(repoRef({ owner: "acme", repo: "new" }), files, newer)).commit, long); await assert.rejects(verify(repoRef({ owner: "acme", repo: "new" }), [{ ...files[0]!, content: "other" }], newer), /not the same as on GitHub/);
+  sha = blobHash("something else", true); await assert.rejects(verify(repoRef({ owner: "acme", repo: "new" }), files, newer), /not the same as on GitHub/);
 });

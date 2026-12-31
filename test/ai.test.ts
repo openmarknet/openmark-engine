@@ -9,12 +9,13 @@ import test from "node:test";
 import { aiCheck } from "../src/cli.ts";
 import { openDb } from "../src/db.ts";
 import { buildManifest, signingKey, type SourceFile } from "../src/manifest.ts";
-import { aiReady, connect, LOOKS, ModelError, settings, type Ask } from "../src/model.ts";
-import { audit } from "../src/pipeline.ts";
+import { aiReady, ANSWER_MS, connect, LOOKS, ModelError, settings, type Ask } from "../src/model.ts";
+import { AI_UNTIL, audit } from "../src/pipeline.ts";
 import { reportHtml } from "../src/report.ts";
-import { clean, decide, DOUBT_SCHEMA, join as together, LIMITS, quoted, readClaims, readVerdicts, review, REVIEW_SCHEMA } from "../src/review.ts";
+import { clean, decide, DOUBT_SCHEMA, join as together, LIMITS, quoted, readClaims, readVerdicts, review, REVIEW_MS, REVIEW_SCHEMA } from "../src/review.ts";
 import { hasBox } from "../src/sandbox.ts";
-import { Busy, Store } from "../src/store.ts";
+import { Busy, LEASE_MINUTES, Store } from "../src/store.ts";
+import { auditTime } from "../src/worker.ts";
 
 const bank = readFileSync(new URL("../benchmark/reentrancy/vulnerable.sol", import.meta.url), "utf8"), lines = bank.split("\n");
 const PAY = lines.findIndex(l => l.includes(".call{value")) + 1, code = new Map([["Bank.sol", lines]]);
@@ -70,7 +71,8 @@ test("a model cannot remove or soften what a tool found", async () => {
   const silent = hit(await run(pretend([], []).ask, true, sent)); assert.deepEqual([silent.basis, silent.review], ["tool_only", null]);
 });
 test("an attack that already worked is never put before the models", { skip: !hasBox && "needs OPENMARK_BOX" }, async () => {
-  const p = pretend([], []), r = await run(p.ask), worked = r.findings.filter(f => f.proof?.result === "exploit works"); assert.ok(worked.length); assert.equal(row(r).status, "done");
+  // The second file has a mistake that no attack proves, so one problem always stays for the models.
+  const open = { path: "Open.sol", content: "pragma solidity 0.8.35;\ncontract Open { address o; function f() external { require(tx.origin == o); } }" }, p = pretend([], []), r = await run(p.ask, true, [...files, open]), worked = r.findings.filter(f => f.proof?.result === "exploit works"); assert.ok(worked.length); assert.equal(row(r).status, "done");
   for (const f of worked) { assert.ok(!p.seen.some(s => s.content.includes(f.title)), f.title); assert.equal(f.review, null); assert.equal(f.severity, "high"); }
   const asked = r.findings.filter(f => !worked.includes(f) && f.severity !== "low"); assert.ok(asked.length); for (const f of asked) assert.ok(p.seen[0]!.content.includes(f.title));
 });
@@ -188,4 +190,31 @@ test("each look gets its own question behind the same instructions, and the judg
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, s = settings(env(url)), t = settings(env(url, { OPENMARK_AI_JUDGE: "three" })); assert.ok(!("missing" in s) && !("missing" in t));
   await connect(s)("reviewer", "code", REVIEW_SCHEMA, undefined, "stuck"); await connect(s)("judge", "code", DOUBT_SCHEMA); await connect(t)("judge", "code", DOUBT_SCHEMA); server.close(); server.closeAllConnections();
   assert.deepEqual(got.map(g => [g.model, g.messages[0].content]), [["one", "You are the reviewer.\n\nYou are the look-stuck."], ["two", "You are the judge."], ["three", "You are the judge."]]);
+});
+test("a reading that comes too late costs only itself, and the report says so", async () => {
+  const good = cast({ money: [claim()] }, [verdict("C1")], [verdict("C1")]), late: Ask = async (role, content, schema, signal, look) => { if (look === "stuck") throw new ModelError("the review ran out of time"); return good(role, content, schema, signal, look); }, r = await run(late);
+  assert.equal(row(r).status, "done"); assert.equal(ai(r).length, 1); assert.match(row(r).detail, /1 of the readings did not finish/); if (hasBox) assert.match(r.components[0]!.withheld!, /AI review/);
+  // A reader that never answers is stopped while the skeptic and the judge still have time.
+  const awake = setInterval(() => {}, 200), slow: Ask = async (role, content, schema, signal, look) => look === "stuck" ? new Promise((_, bad) => signal!.addEventListener("abort", () => bad(new ModelError("the review ran out of time")), { once: true })) : good(role, content, schema, signal, look), s = await review([{ path: "Bank.sol", content: bank }], [], slow, 1500).finally(() => clearInterval(awake));
+  assert.deepEqual([s.claims.length, s.late, s.unchecked], [1, 1, 0]);
+});
+test("a claim that nobody judged in time is counted and never told", async () => {
+  const wide = `contract A {\n${Array.from({ length: 20 }, (_, i) => `  uint256 value${i};`).join("\n")}\n}`, r = await review([{ path: "A.sol", content: wide }], [], async (role, content, _, __, look) => {
+    if (role === "reviewer") return { claims: look === "money" ? Array.from({ length: 12 }, (_, i) => claim({ file: "A.sol", line: i + 2, code: `uint256 value${i};` })) : [], leads: [] };
+    if (content.includes('"id":"C12"')) throw new ModelError("the review ran out of time"); return { verdicts: [] }; });
+  assert.equal(r.claims.length, LIMITS.once); assert.equal(r.unchecked, 12 - LIMITS.once); assert.equal(r.refuted.length, 0);
+});
+test("one audit cannot ask on and on", async () => {
+  const ask = connect({ url: "http://127.0.0.1:9", key: "k".repeat(20), model: { reviewer: "a", skeptic: "b", judge: "c" }, orders: {} as any }, { in: 0, out: 200_000 });
+  await assert.rejects(ask("skeptic", "x", {}), /used up its budget/);
+});
+test("bundled libraries of others are not read by the AI, and the report counts them", async () => {
+  const p = pretend([], []), r = await review([{ path: "src/Bank.sol", content: bank }, { path: "contracts/libs/Own.sol", content: "library Own {}" }, { path: "lib/openzeppelin-contracts/contracts/access/Ownable.sol", content: "contract FROMOUTSIDE {}" }], [], p.ask);
+  assert.deepEqual([r.read, r.libraries], [["src/Bank.sol", "contracts/libs/Own.sol"], 1]); assert.ok(p.seen.every(s => !s.content.includes("FROMOUTSIDE")));
+});
+
+test("the time limits fit into each other, from one answer up to the hold of the worker", () => {
+  const time = (attacks: number, box: boolean) => auditTime({ origin: "submission", ai: true, attacks: Array(attacks).fill({}) }, box);
+  assert.ok(ANSWER_MS <= REVIEW_MS * 0.6, "a reader may use its whole time"); assert.ok(REVIEW_MS < time(0, false)); assert.ok(AI_UNTIL < time(0, true), "the review ends before the audit is stopped"); assert.ok(REVIEW_MS < AI_UNTIL);
+  assert.ok(time(1, true) + 120_000 < LEASE_MINUTES * 60_000, "the result can still be saved");
 });

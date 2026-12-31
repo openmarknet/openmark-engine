@@ -210,7 +210,7 @@ test("a held report keeps the numbers of the new checks and the warning about te
 test("the longest audit ends, and its result can be saved, before another worker may take it", async () => {
   while (await workOnce(store)); const a = await send(), job = (await store.claim())!, [{ left }] = await db.query("select extract(epoch from lease_until - now())::float8 as left from audit where id = $1", [a.json.id]) as any; await store.finish(job, nothing);
   const saved = [{}] as any, time = (o: object, box: boolean) => worker.auditTime({ origin: "submission", ai: false, attacks: [], ...o } as any, box);
-  assert.equal(time({}, false), 60_000); assert.equal(time({ ai: true }, false), 840_000); assert.equal(time({}, true), 390_000); assert.equal(time({ attacks: saved }, true), 450_000); assert.equal(time({ ai: true, attacks: saved }, true), 960_000);
+  assert.equal(time({}, false), 60_000); assert.equal(time({ ai: true }, false), 1_590_000); assert.equal(time({}, true), 390_000); assert.equal(time({ attacks: saved }, true), 450_000); assert.equal(time({ ai: true, attacks: saved }, true), 1_710_000);
   assert.equal(time({ origin: "benchmark" }, false), 300_000); assert.ok(time({ origin: "benchmark" }, true) >= time({}, true));
   for (const origin of ["submission", "benchmark"]) for (const ai of [false, true]) for (const attacks of [[], saved]) for (const box of [false, true]) assert.ok(left * 1000 - time({ origin, ai, attacks }, box) >= 120_000, JSON.stringify({ left, origin, ai, box }));
 });
@@ -222,4 +222,12 @@ test("an attack of a kind that is added later is tried again on the next version
     await store.submit(me, { name: "b", files: [{ path: "A.sol", content: "contract A { uint x; }" }], previous: one.id }); const next = (await store.claim())!; await store.finish(next, nothing);
     assert.deepEqual(next.attacks, [{ rule: 99, path: "A.sol", contract: "A", play: null }]);
   } finally { delete rules[99]; }
+});
+test("a long AI review does not hold up the others: the second place never takes one, and the first takes everything", async () => {
+  while (await workOnce(store)); const me = await store.account("lanes"), put = (name: string, ai: boolean) => store.submit(me, { name, files: FILES, ai }), slow = await put("slow", true);
+  assert.equal(await store.claim(true), null, "the AI audit waits for the first place"); const quick = await put("quick", false), next = await put("next", false);
+  const one = (await store.claim())!; assert.equal(one.id, slow.id); const two = (await store.claim(true))!; assert.equal(two.id, quick.id, "it runs next to the review");
+  await store.finish(two, nothing); const three = (await store.claim(true))!; assert.equal(three.id, next.id); await store.finish(three, nothing); await store.finish(one, nothing);
+  const w = worker.startWorker(store, 20); try { const last = await put("last", true); w.kick(); for (let i = 0; i < 400 && (await db.query("select status from audit where id = $1", [last.id]))[0]!.status !== "done"; i++) await new Promise(r => setTimeout(r, 50)); assert.equal((await db.query("select status from audit where id = $1", [last.id]))[0]!.status, "done"); } finally { await w.stop(); }
+  const after = await put("after", false); await new Promise(r => setTimeout(r, 200)); assert.equal((await db.query("select status from audit where id = $1", [after.id]))[0]!.status, "queued", "a stopped worker takes nothing new"); await clear();
 });

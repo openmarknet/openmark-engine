@@ -9,7 +9,7 @@ import test, { after, before, beforeEach } from "node:test";
 import { createApi } from "../src/api.ts";
 import { openDb, type Db } from "../src/db.ts";
 import { signingKey } from "../src/manifest.ts";
-import { BACK, measure, ORDER, Orders, PAID, readEvent, shop, type Shop } from "../src/orders.ts";
+import { BACK, measure, tooLongForFreeAi, ORDER, Orders, PAID, readEvent, shop, type Shop } from "../src/orders.ts";
 import { ETH } from "../src/money.ts";
 import { review } from "../src/review.ts";
 import { Store, type Caller } from "../src/store.ts";
@@ -162,4 +162,9 @@ test("through the door: only a signed-in wallet orders, sees its own orders and 
   for (const m of ["GET", "DELETE"]) assert.equal((await call(m, `/api/orders/${o.json.id}`, spy)).status, 404);
   assert.equal((await call("GET", "/api/orders", secret)).json.items.length, 1); assert.equal((await call("GET", "/api/orders", spy)).json.items.length, 0);
   assert.equal((await call("DELETE", `/api/orders/${o.json.id}`, secret)).status, 204); assert.equal((await call("DELETE", `/api/orders/${o.json.id}`, secret)).status, 409);
+});
+test("the free AI review takes 500 lines, and long lines, comments and tests cannot trick it", () => {
+  const of = (n: number, line = "uint a;", path = "A.sol") => [{ path, content: `${line}\n`.repeat(n) }];
+  assert.equal(tooLongForFreeAi(of(500)), false); assert.equal(tooLongForFreeAi(of(501)), true); assert.equal(tooLongForFreeAi([...of(300), ...of(300, "uint b;", "B.sol")]), true);
+  assert.equal(tooLongForFreeAi(of(900, "// a word")), false); assert.equal(tooLongForFreeAi(of(900, "uint a;", "test/A.t.sol")), false); assert.equal(tooLongForFreeAi(of(100, `uint a = ${"1".repeat(2000)};`)), true);
 });
